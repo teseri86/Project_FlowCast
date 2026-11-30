@@ -46,24 +46,37 @@ def save(df, folder):
     return path
 
 
-# ---------------------------------------------------------------- USGS
-def update_usgs():
-    print(f"USGS: pulling {START} to today for all active series...")
-    series = pd.read_csv(usgs.SERIES_FILE, dtype=usgs.TEXT_COLUMNS)
-    ids = sorted(series["time_series_id"].unique())
+def window(lookback_days=LOOKBACK_DAYS):
+    """(start, yesterday) for the pull, worked out at CALL time (not import time),
+    so a Lambda container that stays warm overnight still uses the right dates."""
+    today = date.today()
+    return (today - timedelta(days=lookback_days)).isoformat(), (today - timedelta(days=1)).isoformat()
 
+
+# ---------------------------------------------------------------- USGS
+def pull_usgs_recent(series, start):
+    """Last few weeks of USGS daily values for every series in `series`.
+    Returns a cleaned DataFrame. Raises DataRetrievalError if USGS refuses.
+    Used by update_usgs() below AND by the AWS Lambda (lambda_ingest.py)."""
+    ids = sorted(series["time_series_id"].unique())
     frames = []
     for i in range(0, len(ids), usgs.SERIES_PER_BATCH):
         chunk = ids[i:i + usgs.SERIES_PER_BATCH]
-        try:
-            df, _ = usgs.waterdata.get_daily(time_series_id=chunk, time=f"{START}/..", skip_geometry=True)
-        except usgs.DataRetrievalError as e:
-            print(f"  Stopped: {type(e).__name__}: {e}")
-            print("  USGS update NOT saved. Try again later.")
-            return False
+        df, _ = usgs.waterdata.get_daily(time_series_id=chunk, time=f"{start}/..", skip_geometry=True)
         frames.append(usgs.clean(df))
+    return pd.concat(frames, ignore_index=True)
 
-    new = pd.concat(frames, ignore_index=True)
+
+def update_usgs():
+    print(f"USGS: pulling {START} to today for all active series...")
+    series = pd.read_csv(usgs.SERIES_FILE, dtype=usgs.TEXT_COLUMNS)
+    try:
+        new = pull_usgs_recent(series, START)
+    except usgs.DataRetrievalError as e:
+        print(f"  Stopped: {type(e).__name__}: {e}")
+        print("  USGS update NOT saved. Try again later.")
+        return False
+
     path = save(new, usgs.UPDATE_DIR)
     print(f"  saved {len(new):,} rows to {path} "
           f"(dates {new['time'].min()} to {new['time'].max()})")
@@ -72,32 +85,39 @@ def update_usgs():
 
 
 # ------------------------------------------------------------- weather
-def update_weather():
-    print(f"\nWeather: pulling {START} to {YESTERDAY} for every grid square...")
-    mapping = pd.read_csv(weather.MAP_FILE, dtype={"monitoring_location_id": str, "cell_id": str})
+def pull_weather_recent(mapping, start, end):
+    """Open-Meteo daily weather from `start` to `end` for every grid square in
+    `mapping`. Returns a DataFrame. Raises DailyLimitReached or
+    requests.RequestException if a square can't be pulled (nothing partial is kept).
+    Used by update_weather() below AND by the AWS Lambda (lambda_ingest.py)."""
     cells = mapping.drop_duplicates("cell_id")
-
     frames = []
     for _, row in cells.iterrows():
-        try:
-            body = weather._get(weather.ARCHIVE_URL, {
-                "latitude": row["cell_latitude"], "longitude": row["cell_longitude"],
-                "start_date": START, "end_date": YESTERDAY,
-                "daily": ",".join(weather.DAILY_VARIABLES),
-                **weather.UNITS,
-            })
-        except (weather.DailyLimitReached, requests.RequestException) as e:
-            print(f"  Stopped at {row['cell_id']}: {e}")
-            print("  Weather update NOT saved. Try again later.")
-            return False
+        body = weather._get(weather.ARCHIVE_URL, {
+            "latitude": row["cell_latitude"], "longitude": row["cell_longitude"],
+            "start_date": start, "end_date": end,
+            "daily": ",".join(weather.DAILY_VARIABLES),
+            **weather.UNITS,
+        })
         df = weather._daily_to_frame(body)
         df.insert(0, "cell_id", row["cell_id"])
         frames.append(df)
         time.sleep(0.5)  # well under Open-Meteo's 600 calls/minute
+    return pd.concat(frames, ignore_index=True)
 
-    new = pd.concat(frames, ignore_index=True)
+
+def update_weather():
+    print(f"\nWeather: pulling {START} to {YESTERDAY} for every grid square...")
+    mapping = pd.read_csv(weather.MAP_FILE, dtype={"monitoring_location_id": str, "cell_id": str})
+    try:
+        new = pull_weather_recent(mapping, START, YESTERDAY)
+    except (weather.DailyLimitReached, requests.RequestException) as e:
+        print(f"  Stopped: {e}")
+        print("  Weather update NOT saved. Try again later.")
+        return False
+
     path = save(new, weather.UPDATE_DIR)
-    print(f"  saved {len(new):,} rows ({len(frames)} squares) to {path}")
+    print(f"  saved {len(new):,} rows ({new['cell_id'].nunique()} squares) to {path}")
     weather.combine(mapping)
     return True
 

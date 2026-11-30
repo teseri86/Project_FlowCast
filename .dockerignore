@@ -1,0 +1,6 @@
+.env
+.git
+data/
+notebooks/
+**/__pycache__
+flowcast_env/

@@ -107,13 +107,27 @@ class DailyLimitReached(Exception):
     pass
 
 
-def _get(url, params):
-    resp = requests.get(url, params=params, timeout=120)
-    if resp.status_code == 429 or (resp.status_code == 400 and "limit" in resp.text.lower()):
-        reason = resp.json().get("reason", resp.text) if resp.headers.get("content-type", "").startswith("application/json") else resp.text
-        raise DailyLimitReached(reason)
-    resp.raise_for_status()
-    return resp.json()
+def _get(url, params, attempts=4):
+    """GET with retries. A rate limit stops right away (DailyLimitReached);
+    a dropped connection or a garbled/5xx reply is retried after 15s, 30s, 45s."""
+    for attempt in range(1, attempts + 1):
+        try:
+            resp = requests.get(url, params=params, timeout=120)
+        except (requests.ConnectionError, requests.Timeout) as e:
+            problem = str(e)
+        else:
+            if resp.status_code == 429 or (resp.status_code == 400 and "limit" in resp.text.lower()):
+                raise DailyLimitReached(resp.text[:300])
+            try:
+                resp.raise_for_status()
+                return resp.json()
+            except (requests.HTTPError, ValueError):
+                problem = f"HTTP {resp.status_code}, server said: {resp.text[:200]!r}"
+        if attempt == attempts:
+            raise requests.RequestException(f"gave up after {attempts} tries ({problem})")
+        wait = 15 * attempt
+        print(f"    Open-Meteo hiccup ({problem}); retrying in {wait}s...")
+        time.sleep(wait)
 
 
 def _daily_to_frame(body):

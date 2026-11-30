@@ -1,0 +1,7 @@
+# Only what the ingestion Lambda needs (no scikit-learn/joblib - keeps the image small).
+dataretrieval>=1.3.0
+pandas
+numpy
+requests
+boto3
+python-dotenv
