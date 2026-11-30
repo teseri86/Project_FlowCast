@@ -179,7 +179,7 @@ step_alerts() {
   topic=$(aws sns create-topic --name flowcast-alerts --query TopicArn --output text)
   cat > "$WORK/topic-policy.json" <<EOF
 {"Version":"2012-10-17","Statement":[
- {"Sid":"owner","Effect":"Allow","Principal":{"AWS":"arn:aws:iam::$ACCOUNT:root"},"Action":"SNS:*","Resource":"$topic"},
+ {"Sid":"owner","Effect":"Allow","Principal":{"AWS":"arn:aws:iam::$ACCOUNT:root"},"Action":["SNS:Publish","SNS:Subscribe","SNS:Receive","SNS:GetTopicAttributes","SNS:SetTopicAttributes","SNS:ListSubscriptionsByTopic","SNS:AddPermission","SNS:RemovePermission","SNS:DeleteTopic"],"Resource":"$topic"},
  {"Sid":"alarms-and-events","Effect":"Allow","Principal":{"Service":["cloudwatch.amazonaws.com","events.amazonaws.com"]},
   "Action":"sns:Publish","Resource":"$topic","Condition":{"StringEquals":{"aws:SourceAccount":"$ACCOUNT"}}}]}
 EOF
