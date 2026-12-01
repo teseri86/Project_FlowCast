@@ -18,6 +18,8 @@ st.set_page_config(page_title="FlowCast", page_icon="🌊")
 @st.cache_data(ttl=600, show_spinner=False)
 def api_get(path, params=None):
     r = requests.get(f"{API}{path}", params=params, timeout=60)
+    if r.status_code >= 500:   # e.g. a cold-start timeout: don't cache it, so "Check" again retries
+        raise requests.HTTPError(f"HTTP {r.status_code}")
     return r.json()
 
 
