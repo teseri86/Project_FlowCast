@@ -12,20 +12,25 @@ with `python -m src.flowcast.<folder>.<script>` (or `python bin/quickstart.py` f
 6. [model/train_final_models.py: the deployed models](#6-modeltrain_final_modelspy-the-deployed-models)
 7. [api/predict.py: one prediction](#7-apipredictpy-one-prediction)
 8. [bin/: examples](#8-bin-examples)
+9. [AWS: the Lambda functions and deploy/](#9-aws-the-lambda-functions-and-deploy)
+
+FlowCast is written as modules of plain functions, not classes; functions pass pandas DataFrames
+between them. The only class is `DailyLimitReached(Exception)` in `weather_backfill.py`.
 
 ---
 
 ## 1. How the pieces fit
 
 ```
-ingestion/*_backfill.py, daily_update.py ──► raw data (USGS river readings, Open-Meteo weather) ──► S3
+ingestion/*_backfill.py (once), lambda_ingest.py (daily) ──► raw data (USGS river readings, Open-Meteo weather) ──► S3
                                                                 │
 model/build_training_data.py ◄──────────────────────────────────┘   scores + inputs + labels, one row per gauge per day
         │
         ├──► model/compare_models.py      tests models year by year against "same as today"
         └──► model/train_final_models.py  trains the two final models on all years ──► S3 models/final/
-                                                                │
+               (run weekly on SageMaker by lambda_retrain.py)  │
 api/predict.py ◄────────────────────────────────────────────────┘   address ─► gauge ─► live data ─► two answers
+   (served by api/lambda_api.py behind API Gateway; graded daily by model/lambda_monitor.py)
 ```
 
 Key words used below:
@@ -80,8 +85,12 @@ full (all gauges, all measures); choosing what to use happens later, in `build_t
 | `weather_backfill.py` | daily weather for every gauge's grid square, 2020 to now | once |
 | `usgs_history_backfill.py` | the same USGS series, 2007–2019 | once |
 | `weather_history_backfill.py` | the same weather, 2007–2019 | once (about 2 days: free-tier limit) |
-| `daily_update.py` | the last 30 days of both sources | regularly |
-| `upload_to_s3.py` | uploads the raw files to S3 | after downloads |
+| `daily_update.py` | the last 30 days of both sources | daily, through `lambda_ingest.py` on AWS ([section 9](#9-aws-the-lambda-functions-and-deploy)) |
+| `upload_to_s3.py` | uploads the raw files to S3 | once, after the backfills (not for daily files) |
+
+- **`daily_update.pull_usgs_recent(series, start)`** / **`daily_update.pull_weather_recent(mapping, start, end)`**:
+  the 30-day pulls as reusable functions. They return a DataFrame and save nothing, so both the laptop
+  script and the AWS Lambda use them. `daily_update.window()` works out the dates at call time.
 
 Major functions:
 
@@ -204,7 +213,8 @@ bundle["models"]["drought"]["cutoff"]     # e.g. 0.76
 | `describe(result, bundle, miles)` | the plain-language answer |
 
 If the nearest gauge has no recent readings, `main()` tries the next one. Answers are labeled with
-the date they are for; dates already past are marked "(already past)".
+the date they are for; dates already past are marked "(already past)". The live API
+(`api/lambda_api.py`, [section 9](#9-aws-the-lambda-functions-and-deploy)) calls these same functions.
 
 ---
 
@@ -215,3 +225,56 @@ the date they are for; dates already past are marked "(already past)".
 | [`bin/quickstart.py`](../bin/quickstart.py) | trains and tests both models on a 3-gauge sample, then predicts for an address (`--address "..."`, or `--offline`); about a minute, no keys or AWS |
 | [`bin/run_pipeline.ps1`](../bin/run_pipeline.ps1) / [`bin/run_pipeline.sh`](../bin/run_pipeline.sh) | the full pipeline in order (Windows / macOS-Linux) |
 | `bin/sample_data/` | the quickstart data: 3 gauges' streamflow, their weather and USGS series IDs, 2007 to Oct 2026 |
+
+---
+
+## 9. AWS: the Lambda functions and deploy/
+
+Each AWS step is a thin wrapper around the functions above, so the cloud and a laptop run the same
+code. All four Lambdas run as container images (pandas and scikit-learn are too large for a zip upload)
+on x86_64, with role `flowcast-lambda-role`. The three in the `flowcast-app` image set their clock to
+Eastern time at the top, because Lambda runs on UTC.
+
+| Lambda (file) | Started by | What `handler(event, context)` does |
+|---|---|---|
+| `flowcast-daily-ingest` (`ingestion/lambda_ingest.py`) | EventBridge Scheduler, 7:00 a.m. | reads the current combined files from S3, pulls 30 days, merges, writes back, then `raw/_ready/<date>/_READY.json` |
+| `flowcast-predict` (`api/lambda_api.py`) | API Gateway `flowcast-api`, every request | routes `/predict`, `/gauges`, `/health`; returns JSON |
+| `flowcast-retrain` (`model/lambda_retrain.py`) | Scheduler (Sun 8 a.m.), the accuracy alarm, or by hand | starts a SageMaker Training job running `train_final_models` |
+| `flowcast-monitor` (`model/lambda_monitor.py`) | Scheduler, 7:30 a.m. | grades the last 30 days and sends the results to CloudWatch |
+
+### `lambda_ingest.py`
+- **`merge_usgs(old, new)`** / **`merge_weather(old, new)`**: old combined file + new pull; for a day that
+  appears twice, the **new** value wins (this picks up USGS corrections). Refuses to save if the result
+  has fewer rows than before.
+- **`handler()`**: runs USGS and weather independently. If either fails, the other is still saved, no
+  `_READY` file is written, and the run is reported as failed (alarm `flowcast-ingest-failed`). Rerunning
+  the same day is safe.
+
+### `lambda_api.py`
+- **`handle(path, params)`**: `/predict?address=…`, `?lat=…&lon=…` or `?gauge=…`; `/gauges`; `/health`.
+  Bad input or nothing nearby → status 400 with `{"error": "..."}`; anything else → 500, with the full
+  error in CloudWatch.
+- **`predict_near(lat, lon, bundle, ruler)`**: nearest gauge first, skipping gauges with no recent readings.
+- The models and ruler are loaded once per Lambda container (`_load()`), so only the first request is slow.
+
+### `lambda_retrain.py`
+- **`handler()`**: does nothing if a `flowcast-retrain-*` job is already running. Otherwise it calls
+  `create_training_job` with the `flowcast-app` image and the command
+  `python3 -m src.flowcast.model.train_final_models`. Settings: `APP_IMAGE_URI`, `SAGEMAKER_ROLE_ARN` and
+  `TRAINING_INSTANCE` (default `ml.g6.xlarge`, the type the account has quota for).
+
+### `lambda_monitor.py`
+- **`grade_gauge(gid, ...)`**: for each recent day, rebuilds the model inputs with `predict.build_inputs`
+  from data in S3, asks the model, and compares the answer with what happened on the day it predicted.
+- **`summarize(detail)`**: accuracy, real events, share caught, false alarms per model.
+- **`handler()`**: sends `Accuracy`, `Caught`, `DaysChecked` (per model) and `DataAgeDays` to CloudWatch
+  namespace `FlowCast`, and saves the details to `processed/monitoring/<date>/model_health.csv`.
+
+### `deploy/`
+| Folder | Contents |
+|---|---|
+| `deploy/ingest/` | `Dockerfile`, `requirements.txt` (no scikit-learn) and the step-by-step setup in `README.md` |
+| `deploy/app/` | `Dockerfile`, `requirements.txt`, `setup.sh` (build, permissions, retrain, training-status, predict, api, monitor, schedules, alerts, update, status) and `README.md` |
+
+One image, `flowcast-app`, both trains the models (SageMaker) and loads them (Lambda), so the
+scikit-learn version that saves a model is always the one that reads it.

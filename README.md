@@ -4,12 +4,14 @@ High-water and drought prediction for rivers and streams in Mecklenburg County, 
 NC/SC counties, built on USGS river readings and Open-Meteo weather, with a serverless AWS pipeline.
 
 **Quick links:** [Get started](#get-started-train-the-demo-and-get-a-prediction-for-an-address) ·
+[Running on AWS](#running-on-aws) · [Prediction API](#prediction-api) ·
 [Code documentation](docs/documentation.md) · [Examples in bin/](bin/) · [License](LICENSE) ·
 [Contact](#contact)
 
-**Status:** prototype. The data pipeline, training data, model evaluation, final models and a local
-prediction script work. The AWS prediction API, daily automation, monitoring and the Streamlit app are
-not built yet. FlowCast is **not** an official warning service; see [Limitations](#limitations).
+**Status:** prototype, running on AWS. Data ingestion (daily at 7:00 a.m. Eastern), SageMaker
+retraining (weekly), the prediction API, daily model monitoring and email alerts are live. The
+Streamlit app is [status of the Streamlit app]. FlowCast is **not** an official warning service; see
+[Limitations](#limitations).
 
 ## What it predicts
 
@@ -36,12 +38,17 @@ Address ─► US Census Geocoder ─► nearest gauge with a model (≤ 10 mile
 ```
 
 1. **Ingestion** downloads USGS daily river readings and Open-Meteo daily weather (all gauges, all
-   measures; nothing is filtered at download time) and stores them in S3.
+   measures; nothing is filtered at download time) and stores them in S3. On AWS, a Lambda function
+   adds the last 30 days every morning.
 2. **Training data** turns each gauge's readings into two 0–100 scores compared against the gauge's own
    history, adds weather inputs, and labels each day.
 3. **Model comparison** tests the models year by year (2017–2025+) against a "same as today" baseline.
 4. **Final models** are trained on all years and saved, with everything needed to use them, to S3.
-5. **Prediction** (`predict.py`) runs both models for one address or gauge.
+   On AWS, a SageMaker Training job retrains them weekly.
+5. **Prediction** (`predict.py`) runs both models for one address or gauge. On AWS, it is served by a
+   Lambda function behind API Gateway.
+6. **Monitoring** grades the last 30 days of predictions every morning and raises CloudWatch alarms;
+   an accuracy drop starts retraining automatically.
 
 ## Project structure
 
@@ -54,16 +61,23 @@ src/flowcast/
     weather_backfill.py          one-time: Open-Meteo weather, 2020 to now
     usgs_history_backfill.py     one-time: USGS daily values, 2007-2019
     weather_history_backfill.py  one-time: Open-Meteo weather, 2007-2019 (about 2 days: free-tier limit)
-    daily_update.py              run regularly: last 30 days of both sources
-    upload_to_s3.py              uploads the raw data to S3
+    daily_update.py              last 30 days of both sources (now run daily by lambda_ingest.py)
+    upload_to_s3.py              uploads the raw data to S3 (one-time; the Lambda handles daily files)
+    lambda_ingest.py             AWS Lambda: the daily update, reading and writing S3 directly
   model/
     build_training_data.py       scores, inputs and labels: one row per gauge per day
     compare_models.py            9-year test of baseline vs decision tree vs boosted trees
-    train_final_models.py        trains and saves the two final models + the ruler
+    train_final_models.py        trains and saves the two final models + the ruler (also the SageMaker job)
+    lambda_retrain.py            AWS Lambda: starts a SageMaker Training job
+    lambda_monitor.py            AWS Lambda: grades the last 30 days, sends results to CloudWatch
     validate_labels.py           LEGACY - checks the OLD labels against NWS flood stages / Drought Monitor
   api/
-    predict.py                   address or gauge -> both answers (core of the future API)
+    predict.py                   address or gauge -> both answers
+    lambda_api.py                AWS Lambda behind API Gateway: /predict, /gauges, /health
   geocoding/                     (empty - geocoding currently lives in api/predict.py)
+deploy/
+  ingest/                        Dockerfile + steps for the daily ingestion Lambda (image flowcast-ingest)
+  app/                           Dockerfile + setup.sh for the API, retraining and monitoring (image flowcast-app)
 bin/
   quickstart.py                  train both models on a small sample, then predict for an address - no keys or AWS
   run_pipeline.ps1 / .sh         the full pipeline in order (Windows / macOS-Linux)
@@ -74,7 +88,8 @@ notebooks/
   eda_raw_data.ipynb             exploratory analysis; section 9 lists the design decisions
 resources/                       USGS candidate site list
 data/                            local data files (not in git)
-app/  tests/                     (not built yet)
+app/                             Streamlit web app [update when the app is added]
+tests/                           (not built yet)
 ```
 
 ## Setup
@@ -120,7 +135,8 @@ Latest complete day: ...  reading ... cfs  (... of past days; 7-day average ... 
 ```
 The demo only knows the 3 sample gauges, so use an address in or near Charlotte, Davidson or Rock Hill.
 No internet? Add `--offline` to replay a recent day from the sample. The full app
-(`src/flowcast/api/predict.py`) covers 82 gauges.
+(`src/flowcast/api/predict.py` and the [prediction API](#prediction-api)) covers 85 gauges
+(as of the Nov 30, 2026 training run).
 
 ## Running the pipeline
 
@@ -136,11 +152,11 @@ python -m src.flowcast.ingestion.weather_history_backfill    # stops at the dail
 ```
 Add `--status` to any backfill to check progress without calling the API.
 
-**2. Keeping the data current** (after a gap of more than 30 days, raise `LOOKBACK_DAYS` in `daily_update.py` for one run):
-```
-python -m src.flowcast.ingestion.daily_update
-python -m src.flowcast.ingestion.upload_to_s3
-```
+**2. Keeping the data current:** done automatically on AWS every morning by `flowcast-daily-ingest`
+(see [Running on AWS](#running-on-aws)). **Do not run `daily_update` + `upload_to_s3` from a laptop
+any more:** a laptop upload on the same day would replace the Lambda's files. To refresh only your local
+copy, run `python -m src.flowcast.ingestion.daily_update` without uploading. After an AWS outage of more
+than 30 days, raise `LOOKBACK_DAYS` in `daily_update.py`, rebuild the ingest image, and run it once.
 
 **3. Models** (after new data, or when changing the design):
 ```
@@ -157,6 +173,65 @@ python -m src.flowcast.model.train_final_models     # ~1-2 min; saves the final 
 python -m src.flowcast.api.predict --address "600 E 4th St, Charlotte, NC"
 python -m src.flowcast.api.predict --gauge USGS-0212419274
 ```
+
+## Running on AWS
+
+Everything below runs in AWS account region **us-east-1**, with S3 bucket `flowcast-pred-app-data`.
+Nobody needs to run anything by hand day to day.
+
+```
+7:00 a.m.   EventBridge Scheduler ─► Lambda flowcast-daily-ingest ─► S3 raw/ (+ raw/_ready/<date>/_READY.json)
+7:30 a.m.   EventBridge Scheduler ─► Lambda flowcast-monitor ─► CloudWatch metrics ─► alarms ─► SNS email
+Sun 8 a.m.  EventBridge Scheduler ─► Lambda flowcast-retrain ─► SageMaker Training job ─► S3 models/final/
+accuracy < 85%  ─► CloudWatch alarm ─► email + flowcast-retrain (automatic fix)
+any time    API Gateway flowcast-api ─► Lambda flowcast-predict ─► newest model + live USGS/Open-Meteo ─► JSON
+```
+
+| Piece | AWS service | Code | Image (ECR) |
+|---|---|---|---|
+| Daily ingestion | Lambda + EventBridge Scheduler | `src/flowcast/ingestion/lambda_ingest.py` | `flowcast-ingest` |
+| Retraining | Lambda + SageMaker Training job | `src/flowcast/model/lambda_retrain.py`, `train_final_models.py` | `flowcast-app` |
+| Prediction API | Lambda + API Gateway | `src/flowcast/api/lambda_api.py` | `flowcast-app` |
+| Monitoring | Lambda + CloudWatch | `src/flowcast/model/lambda_monitor.py` | `flowcast-app` |
+| Alerts | CloudWatch alarms + SNS topic `flowcast-alerts` | `deploy/app/setup.sh alerts` | |
+| Web app | ECS Fargate | `app/` | `flowcast-streamlit` |
+
+**Set up or update** (in AWS CloudShell, from the repo root):
+- Ingestion: follow [`deploy/ingest/README.md`](deploy/ingest/README.md).
+- API, retraining, monitoring and alerts: [`deploy/app/README.md`](deploy/app/README.md), using
+  `bash deploy/app/setup.sh <step>`. After a code change: `git pull`, `bash deploy/app/setup.sh build`,
+  then `bash deploy/app/setup.sh update`.
+- See everything at once: `bash deploy/app/setup.sh status`.
+
+**IAM roles:** `flowcast-lambda-role` (Lambdas), `flowcast-scheduler-role` (EventBridge Scheduler),
+the SageMaker execution role (training jobs), `flowcast-ecs-execution-role` and `flowcast-streamlit-role`
+(web app). Team members are in the `flowcast-developers` group.
+
+**Keys:** the USGS token is an environment variable on the Lambda functions, never in the repository.
+Open-Meteo needs no key.
+
+## Prediction API
+
+Base address: `https://4lgodh4wy8.execute-api.us-east-1.amazonaws.com`
+
+| Call | Returns |
+|---|---|
+| `GET /predict?address=600 E 4th St, Charlotte, NC` | the nearest gauge with a model (within 10 miles) and both answers |
+| `GET /predict?lat=35.22&lon=-80.84` | the same, from coordinates |
+| `GET /predict?gauge=USGS-02146409` | one gauge |
+| `GET /gauges` | every gauge that has a model (for a map) |
+| `GET /health` | the model's training date and gauge count |
+
+```python
+import requests
+API = "https://4lgodh4wy8.execute-api.us-east-1.amazonaws.com"
+data = requests.get(f"{API}/predict", params={"address": "600 E 4th St, Charlotte, NC"}, timeout=60).json()
+data["high_water"]["answer"], data["drought"]["for_date"], data["summary"]
+```
+
+Each answer has `answer` (true/false), `for_date`, `method` and `past_test` (accuracy in the 9-year
+test). Problems come back as `{"error": "..."}` with status 400 (for example, no gauge within 10 miles).
+The first call after a quiet period can take 20–30 seconds while the Lambda starts.
 
 ## Main files
 
@@ -177,9 +252,12 @@ python -m src.flowcast.api.predict --gauge USGS-0212419274
 | Folder | Contents |
 |---|---|
 | `raw/usgs/...`, `raw/openmeteo/...` | Downloaded data, 2020 to now, and each daily update |
+| `raw/_ready/` | One `_READY.json` per day: that day's ingestion finished for both sources |
 | `reference/usgs/...`, `reference/openmeteo/...` | 2007–2019 history (uploaded once; never changes) |
 | `processed/training_data/`, `processed/model/`, `processed/validation/` | Training data, test results, validation files |
-| `models/final/` | The deployed models, their info file and the ruler |
+| `processed/monitoring/` | The daily model health check: predicted vs actual, per gauge and day |
+| `models/final/` | The deployed models, their info file and the ruler (the API loads the newest) |
+| `models/training_jobs/` | SageMaker's record of each training job |
 
 ## Method
 
@@ -205,15 +283,23 @@ python -m src.flowcast.api.predict --gauge USGS-0212419274
 
 | Model | Without rain information | With the rain that actually fell |
 |---|---|---|
-| High water, 1 day (boosted trees) | does not beat "same as today" | catches ~72% of high-water days; ~71% of warnings right |
+| High water, 1 day (boosted trees) | does not beat "same as today" | catches ~71% of high-water days; ~71% of warnings right |
 | Drought, 7 days (boosted trees) | does not beat "same as today" | catches ~66% of drought days; ~56% of warnings right |
 
 Most of the predictive power comes from knowing the rain ahead. Real accuracy with real forecasts will be
-**lower** than the right-hand column; it has not been measured yet.
+**lower** than the right-hand column; it has not been measured yet. (The API reports these figures as
+`past_test` with each answer.)
+
+**Daily monitoring:** `flowcast-monitor` grades the last 30 days every morning (CloudWatch namespace
+`FlowCast`: `Accuracy`, `Caught`, `DaysChecked`, `DataAgeDays`). Its first numbers after a retrain are
+optimistic, because those days were part of the training data; they become a fair test as new days
+arrive. High accuracy can hide missed events (most days are "no"), so `Caught` is the number to watch.
 
 ## Limitations
 
 - Accuracy with real rain forecasts is unmeasured (the tests used rain that actually fell).
+- Short horizons by design: 1 day for high water, 7 days for drought. Past a few days, the answer depends
+  mostly on the rain forecast. Longer horizons are future work.
 - Daily averages hide short flood peaks on fast creeks; "high water" is relative to each river, not
   official flood stage.
 - History starts in 2007; gauges with less than 10 years are not covered.

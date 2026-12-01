@@ -27,7 +27,7 @@ IMAGE=$REGISTRY/$REPO_NAME:latest
 LAMBDA_ROLE=arn:aws:iam::$ACCOUNT:role/flowcast-lambda-role
 SCHEDULER_ROLE=arn:aws:iam::$ACCOUNT:role/flowcast-scheduler-role
 FN_ARN=arn:aws:lambda:$REGION:$ACCOUNT:function
-TRAINING_INSTANCE=${TRAINING_INSTANCE:-ml.m5.xlarge}
+TRAINING_INSTANCE=${TRAINING_INSTANCE:-ml.g6.xlarge}   # the account's training quota; switch to ml.m5.large once approved
 export AWS_DEFAULT_REGION=$REGION
 WORK=$(mktemp -d)
 
@@ -99,6 +99,10 @@ step_retrain() {
   echo "  SageMaker role: $sm_role   training instance: $TRAINING_INSTANCE"
   lambda_from_image flowcast-retrain src.flowcast.model.lambda_retrain.handler 512 60 512 \
     "{\"Variables\":{\"S3_BUCKET_NAME\":\"$BUCKET\",\"APP_IMAGE_URI\":\"$IMAGE\",\"SAGEMAKER_ROLE_ARN\":\"$sm_role\",\"TRAINING_INSTANCE\":\"$TRAINING_INSTANCE\"}}"
+  # an existing function keeps its old settings unless we set them again (e.g. a new TRAINING_INSTANCE)
+  aws lambda update-function-configuration --function-name flowcast-retrain --environment \
+    "{\"Variables\":{\"S3_BUCKET_NAME\":\"$BUCKET\",\"APP_IMAGE_URI\":\"$IMAGE\",\"SAGEMAKER_ROLE_ARN\":\"$sm_role\",\"TRAINING_INSTANCE\":\"$TRAINING_INSTANCE\"}}" >/dev/null
+  aws lambda wait function-updated --function-name flowcast-retrain
   echo "Starting a training job..."
   aws lambda invoke --function-name flowcast-retrain --cli-binary-format raw-in-base64-out \
     --payload '{"reason":"first run from setup.sh"}' "$WORK/out.json" >/dev/null
