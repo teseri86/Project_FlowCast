@@ -27,6 +27,7 @@ import argparse
 import math
 import os
 import tempfile
+import time
 from datetime import date, timedelta
 
 import joblib
@@ -97,12 +98,20 @@ def fetch_recent_levels(gauge_id, measure, days=HISTORY_DAYS):
     return df.groupby("date", as_index=False)["level_value"].mean()
 
 
-def fetch_weather(cell_lat, cell_lon, past_days=HISTORY_DAYS, forecast_days=8):
-    """Recent days + forecast for one grid square, from Open-Meteo. Columns: date + WEATHER_VARIABLES."""
-    r = requests.get(FORECAST_URL, params={"latitude": cell_lat, "longitude": cell_lon,
-                                           "daily": ",".join(WEATHER_VARIABLES), "past_days": past_days,
-                                           "forecast_days": forecast_days, **WEATHER_UNITS}, timeout=60)
-    r.raise_for_status()
+def fetch_weather(cell_lat, cell_lon, past_days=HISTORY_DAYS, forecast_days=8, attempts=3):
+    """Recent days + forecast for one grid square, from Open-Meteo. Columns: date + WEATHER_VARIABLES.
+    Retries a brief outage (waits 1 s, then 3 s); short timeouts keep the API under API Gateway's 30 s."""
+    for attempt in range(1, attempts + 1):
+        try:
+            r = requests.get(FORECAST_URL, params={"latitude": cell_lat, "longitude": cell_lon,
+                                                   "daily": ",".join(WEATHER_VARIABLES), "past_days": past_days,
+                                                   "forecast_days": forecast_days, **WEATHER_UNITS}, timeout=8)
+            r.raise_for_status()
+            break
+        except requests.RequestException:
+            if attempt == attempts:
+                raise
+            time.sleep(1 if attempt == 1 else 3)
     w = pd.DataFrame(r.json()["daily"]).rename(columns={"time": "date"})
     w["date"] = pd.to_datetime(w["date"])
     return w
@@ -199,7 +208,12 @@ def predict_gauge(gauge, bundle, ruler, levels=None, weather=None, day0=None):
     if levels is None:
         levels = fetch_recent_levels(gid, measure)
     if weather is None:
-        weather = fetch_weather(cell["cell_latitude"], cell["cell_longitude"])
+        try:
+            weather = fetch_weather(cell["cell_latitude"], cell["cell_longitude"])
+        except requests.RequestException as e:
+            # Open-Meteo down: answer anyway with "same as today" (the no-forecast fallback below)
+            print(f"  NOTE: no weather from Open-Meteo ({e}); answering 'same as today'.")
+            weather = pd.DataFrame(columns=["date"] + WEATHER_VARIABLES).astype({"date": "datetime64[ns]"})
 
     x, day0, today = build_inputs(levels, weather, float(gauge["drainage_area"]), bundle["scoring"], ruler_gauge, day0)
     if (pd.Timestamp(date.today()) - day0).days > 3:
