@@ -17,7 +17,7 @@ WHAT IT DOES (once a day, started by EventBridge Scheduler)
        raw/openmeteo/daily_weather/<date>/weather_daily_2020_present.csv
   5. ONLY if both sources succeeded, writes the marker
        raw/_ready/<date>/_READY.json
-     That file is what triggers the next pipeline step (feature prep).
+     That file is the record that the day's data arrived complete (both sources).
 
 If one source fails, the other is still saved, no marker is written, and the
 Lambda reports an error (it shows up red in CloudWatch). Running it again the
@@ -143,7 +143,7 @@ def handler(event=None, context=None):
     marker = os.path.join("data", "_READY.json")
     with open(marker, "w") as f:
         json.dump(result, f, indent=2)
-    storage.upload_file(marker, READY_FOLDER)  # -> raw/_ready/<date>/_READY.json  (triggers feature prep)
+    storage.upload_file(marker, READY_FOLDER)  # -> raw/_ready/<date>/_READY.json  (today's data is complete)
 
     print(json.dumps(result, indent=2))
     return result

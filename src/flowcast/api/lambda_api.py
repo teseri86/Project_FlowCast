@@ -23,6 +23,14 @@ LAMBDA SETTINGS (deploy/app/README.md)
     Memory 3008 MB, timeout 60 s. Env: S3_BUCKET_NAME, API_USGS_PAT. Role: flowcast-lambda-role
 """
 
+import os
+import time
+
+# Lambda's clock runs on UTC, so after 7 p.m. Eastern "today" would already be tomorrow.
+# Use Charlotte's time instead (Eastern, with daylight saving; this rule needs no time-zone files).
+os.environ["TZ"] = "EST5EDT,M3.2.0,M11.1.0"
+time.tzset()
+
 import json
 import traceback
 

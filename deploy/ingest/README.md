@@ -1,8 +1,8 @@
 # Daily ingestion Lambda: build, deploy, schedule
 
 What runs: `src/flowcast/ingestion/lambda_ingest.py`, the same pull as `daily_update.py`, but it reads
-and writes S3 directly. After a successful run it writes `raw/_ready/<date>/_READY.json`, which will
-trigger the next step (feature prep).
+and writes S3 directly. After a successful run it writes `raw/_ready/<date>/_READY.json`, a record that
+that day's data arrived complete (both USGS and Open-Meteo).
 
 Account `<ACCOUNT_ID>`, region **us-east-1**, ECR repo `flowcast-ingest`, bucket `flowcast-pred-app-data`.
 

@@ -18,12 +18,18 @@ It will not start a second job while one is already running.
 LAMBDA SETTINGS (deploy/app/README.md)
     Image: flowcast-app, CMD src.flowcast.model.lambda_retrain.handler
     Memory 512 MB, timeout 60 s. Role: flowcast-lambda-role
-    Env: S3_BUCKET_NAME, APP_IMAGE_URI, SAGEMAKER_ROLE_ARN, TRAINING_INSTANCE (default ml.m5.xlarge)
+    Env: S3_BUCKET_NAME, APP_IMAGE_URI, SAGEMAKER_ROLE_ARN, TRAINING_INSTANCE (default ml.g6.xlarge)
 """
 
-import json
 import os
 import time
+
+# Lambda's clock runs on UTC, so after 7 p.m. Eastern "today" would already be tomorrow.
+# Use Charlotte's time instead (Eastern, with daylight saving; this rule needs no time-zone files).
+os.environ["TZ"] = "EST5EDT,M3.2.0,M11.1.0"
+time.tzset()
+
+import json
 
 import boto3
 
@@ -54,7 +60,7 @@ def handler(event=None, context=None):
         },
         RoleArn=os.environ["SAGEMAKER_ROLE_ARN"],
         OutputDataConfig={"S3OutputPath": f"s3://{bucket}/models/training_jobs/"},
-        ResourceConfig={"InstanceType": os.environ.get("TRAINING_INSTANCE", "ml.m5.xlarge"),
+        ResourceConfig={"InstanceType": os.environ.get("TRAINING_INSTANCE", "ml.g6.xlarge"),
                         "InstanceCount": 1, "VolumeSizeInGB": 30},
         StoppingCondition={"MaxRuntimeInSeconds": 2 * 3600},
         Environment={"S3_BUCKET_NAME": bucket, "FLOWCAST_DATA_SOURCE": "s3",
