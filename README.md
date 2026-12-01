@@ -10,7 +10,7 @@ NC/SC counties, built on USGS river readings and Open-Meteo weather, with a serv
 
 **Status:** prototype, running on AWS. Data ingestion (daily at 7:00 a.m. Eastern), SageMaker
 retraining (weekly), the prediction API, daily model monitoring and email alerts are live. The
-Streamlit app is [status of the Streamlit app]. FlowCast is **not** an official warning service; see
+Streamlit app is WIP. FlowCast is **not** an official warning service; see
 [Limitations](#limitations).
 
 ## What it predicts
