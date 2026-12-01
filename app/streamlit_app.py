@@ -62,7 +62,7 @@ def show_charts(gauge_id):
     hist = safe_get("/history", {"gauge": gauge_id, "days": days})
 
     if "error" in hist:
-        st.info(f"Trend charts aren't available yet: {hist['error']}")
+        st.info(f"Trend charts aren't available right now: {hist['error']}")
         return
 
     df = pd.DataFrame(hist["days"])
@@ -73,7 +73,7 @@ def show_charts(gauge_id):
         id_vars="date",
         value_vars=["level", "avg7"],
         var_name="series",
-        value_name="cfs",
+        value_name="value",
     ).replace({"level": "Daily level", "avg7": "7-day average"})
 
     lines = (
@@ -81,7 +81,7 @@ def show_charts(gauge_id):
         .mark_line()
         .encode(
             x=alt.X("date:T", title=None),
-            y=alt.Y("cfs:Q", title="Flow (cfs)"),
+            y=alt.Y("value:Q", title=f"Level ({hist.get('units', 'cfs')})"),
             color=alt.Color("series:N", title=None),
         )
     )

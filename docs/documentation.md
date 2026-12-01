@@ -238,7 +238,7 @@ Eastern time at the top, because Lambda runs on UTC.
 | Lambda (file) | Started by | What `handler(event, context)` does |
 |---|---|---|
 | `flowcast-daily-ingest` (`ingestion/lambda_ingest.py`) | EventBridge Scheduler, 7:00 a.m. | reads the current combined files from S3, pulls 30 days, merges, writes back, then `raw/_ready/<date>/_READY.json` |
-| `flowcast-predict` (`api/lambda_api.py`) | API Gateway `flowcast-api`, every request | routes `/predict`, `/gauges`, `/health`; returns JSON |
+| `flowcast-predict` (`api/lambda_api.py`) | API Gateway `flowcast-api`, every request | routes `/predict`, `/history`, `/gauges`, `/health`; returns JSON |
 | `flowcast-retrain` (`model/lambda_retrain.py`) | Scheduler (Sun 8 a.m.), the accuracy alarm, or by hand | starts a SageMaker Training job running `train_final_models` |
 | `flowcast-monitor` (`model/lambda_monitor.py`) | Scheduler, 7:30 a.m. | grades the last 30 days and sends the results to CloudWatch |
 
@@ -254,6 +254,9 @@ Eastern time at the top, because Lambda runs on UTC.
 - **`handle(path, params)`**: `/predict?address=…`, `?lat=…&lon=…` or `?gauge=…`; `/gauges`; `/health`.
   Bad input or nothing nearby → status 400 with `{"error": "..."}`; anything else → 500, with the full
   error in CloudWatch.
+- **`history(gid, days, bundle, ruler, sites)`**: `/history` for the app's charts. Scores each recent day with
+  `predict.score_days`, and gives the high-water line (90th percentile of past days) and each day's drought
+  line (10th percentile of the 7-day average within ±15 calendar days), using the same other-years rule.
 - **`predict_near(lat, lon, bundle, ruler)`**: nearest gauge first, skipping gauges with no recent readings.
 - The models and ruler are loaded once per Lambda container (`_load()`), so only the first request is slow.
 

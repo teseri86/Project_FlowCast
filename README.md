@@ -219,6 +219,7 @@ Base address: `https://4lgodh4wy8.execute-api.us-east-1.amazonaws.com`
 | `GET /predict?address=600 E 4th St, Charlotte, NC` | the nearest gauge with a model (within 10 miles) and both answers |
 | `GET /predict?lat=35.22&lon=-80.84` | the same, from coordinates |
 | `GET /predict?gauge=USGS-02146409` | one gauge |
+| `GET /history?gauge=USGS-02146409&days=90` | the last 30–365 days for one gauge: level, 7-day average, drought line, both scores, and the high-water line (for the app's charts) |
 | `GET /gauges` | every gauge that has a model (for a map) |
 | `GET /health` | the model's training date and gauge count |
 

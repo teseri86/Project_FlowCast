@@ -7,6 +7,9 @@ ENDPOINTS (GET)
     /predict?address=600 E 4th St, Charlotte, NC     nearest gauge with a model (within 10 miles)
     /predict?lat=35.22&lon=-80.84                     same, from coordinates
     /predict?gauge=USGS-0212419274                     one gauge
+    /history?gauge=USGS-02146409&days=90               last 30-365 days for one gauge (for the app's charts):
+                                                       {"units", "hw_threshold", "days": [{"date", "level", "avg7",
+                                                        "dry_line", "hw_score", "dry_score"}, ...]}
     /gauges                                            every gauge that has a model (for the map)
     /health                                            model date and gauge count (quick "is it up?")
 
@@ -114,6 +117,48 @@ def predict_near(lat, lon, bundle, ruler):
                      f"has recent readings.")
 
 
+def history(gid, days, bundle, ruler, sites):
+    """The last `days` days for one gauge, scored exactly like the models see them (for the app's charts).
+    Each day: level, 7-day average (avg7), drought line for that time of year (dry_line), hw_score, dry_score.
+    hw_threshold is the level at which hw_score reaches the high-water cut (90th percentile of past days)."""
+    settings = bundle["scoring"]
+    ruler_gauge = ruler[ruler["monitoring_location_id"] == gid]
+    if ruler_gauge.empty:
+        raise ValueError(f"{gid} has no model.")
+    measure = ruler_gauge["measure"].iloc[0]
+
+    # extra days in front so the first shown day already has a full 7-day average
+    levels = predict.fetch_recent_levels(gid, measure, days=days + 10)
+    full = pd.DataFrame({"date": pd.date_range(levels["date"].min(), levels["date"].max())})
+    lv = full.merge(levels, on="date", how="left")
+    lv["level_7d"] = lv["level_value"].rolling(settings["smooth_days"], min_periods=5).mean().round(6)
+    lv = predict.score_days(lv, ruler_gauge, settings)
+
+    # the lines on the chart, from the same ruler and the same "other years" rule as the scores
+    this_year = pd.Timestamp.today().year
+    r_year = ruler_gauge["date"].dt.year.to_numpy()
+    r_doy = predict.day_of_year_365(ruler_gauge["date"])
+    r_level = ruler_gauge["level_value"].to_numpy(dtype=float)
+    r_level7 = ruler_gauge["level_7d"].to_numpy(dtype=float)
+    hw_threshold = float(np.nanpercentile(r_level[r_year != this_year], settings["high_pct"]))
+    dry_line = []
+    for day in lv["date"]:
+        d = predict.day_of_year_365(pd.Series([day]))[0]
+        dist = np.minimum(np.abs(r_doy - d), 365 - np.abs(r_doy - d))
+        near = (r_year != day.year) & (dist <= settings["window_days"])
+        dry_line.append(float(np.nanpercentile(r_level7[near], settings["low_pct"])) if near.any() else np.nan)
+    lv["dry_line"] = dry_line
+
+    lv = lv[lv["date"] > lv["date"].max() - pd.Timedelta(days=days)]
+    rows = [{"date": r.date, "level": r.level_value, "avg7": r.level_7d, "dry_line": r.dry_line,
+             "hw_score": r.hw_score, "dry_score": r.dry_score} for r in lv.itertuples()]
+    name = sites.loc[sites["monitoring_location_id"] == gid, "monitoring_location_name"]
+    return {"gauge": gid, "name": name.iloc[0] if not name.empty else gid,
+            "units": "cfs" if measure == "streamflow" else "ft",
+            "hw_threshold": hw_threshold, "high_pct": settings["high_pct"], "low_pct": settings["low_pct"],
+            "days": rows}
+
+
 def handle(path, params):
     bundle, ruler, sites = _load()
     path = "/" + path.strip("/").split("/")[-1] if path else "/"
@@ -144,7 +189,19 @@ def handle(path, params):
             return 200, out
         return 400, {"error": "Give one of: address=..., lat=...&lon=..., or gauge=..."}
 
-    return 404, {"error": f"Unknown path {path}. Use /predict, /gauges or /health."}
+    if path == "/history":
+        gid = params.get("gauge")
+        if not gid:
+            return 400, {"error": "Give gauge=USGS-..."}
+        if gid not in bundle["trained_on"]["gauges"]:
+            return 400, {"error": f"{gid} has no model."}
+        try:
+            days = int(params.get("days", 90))
+        except ValueError:
+            return 400, {"error": "days must be a whole number (30 to 365)."}
+        return 200, history(gid, min(max(days, 7), 365), bundle, ruler, sites)
+
+    return 404, {"error": f"Unknown path {path}. Use /predict, /history, /gauges or /health."}
 
 
 def handler(event, context=None):
