@@ -4,13 +4,14 @@ High-water and drought prediction for rivers and streams in Mecklenburg County, 
 NC/SC counties, built on USGS river readings and Open-Meteo weather, with a serverless AWS pipeline.
 
 **Quick links:** [Get started](#get-started-train-the-demo-and-get-a-prediction-for-an-address) ·
-[Running on AWS](#running-on-aws) · [Prediction API](#prediction-api) ·
+[Web app](#web-app) · [Running on AWS](#running-on-aws) · [AWS setup guide](docs/aws_setup.md) ·
+[Prediction API](#prediction-api) ·
 [Code documentation](docs/documentation.md) · [Examples in bin/](bin/) · [License](LICENSE) ·
 [Contact](#contact)
 
 **Status:** prototype, running on AWS. Data ingestion (daily at 7:00 a.m. Eastern), SageMaker
-retraining (weekly), the prediction API, daily model monitoring and email alerts are live. The
-Streamlit app is WIP. FlowCast is **not** an official warning service; see
+retraining (weekly), the prediction API, daily model monitoring, email alerts and the Streamlit
+[web app](#web-app) are live. FlowCast is **not** an official warning service; see
 [Limitations](#limitations).
 
 ## What it predicts
@@ -48,7 +49,7 @@ Address ─► US Census Geocoder ─► nearest gauge with a model (≤ 10 mile
 5. **Prediction** (`predict.py`) runs both models for one address or gauge. On AWS, it is served by a
    Lambda function behind API Gateway.
 6. **Monitoring** grades the last 30 days of predictions every morning and raises CloudWatch alarms;
-   an accuracy drop starts retraining automatically.
+   when the models start missing real events (recall drops), retraining starts automatically.
 
 ## Project structure
 
@@ -88,7 +89,7 @@ notebooks/
   eda_raw_data.ipynb             exploratory analysis; section 9 lists the design decisions
 resources/                       USGS candidate site list
 data/                            local data files (not in git)
-app/                             Streamlit web app [update when the app is added]
+app/                             Streamlit web app: address lookup, both answers, trend charts (runs on ECS Fargate)
 tests/                           (not built yet)
 ```
 
@@ -174,16 +175,31 @@ python -m src.flowcast.api.predict --address "600 E 4th St, Charlotte, NC"
 python -m src.flowcast.api.predict --gauge USGS-0212419274
 ```
 
+## Web app
+
+**Current address:** [current web app address] (as of [date])
+
+Type an address in Mecklenburg County or the surrounding counties to get the nearest gauge's high-water
+and drought answers, the latest reading, and trend charts of the last 30–365 days. The first lookup after
+a quiet period can take up to 30 seconds while the API starts.
+
+The app runs on ECS Fargate without a load balancer, to keep costs down, so **its address changes
+whenever it is redeployed**. To get the current one, run `bash deploy/app/setup.sh app-url` in AWS
+CloudShell. To run it locally against the live API: `pip install -r app/requirements.txt`, then
+`streamlit run app/streamlit_app.py`.
+
 ## Running on AWS
 
-Everything below runs in AWS account region **us-east-1**, with S3 bucket `flowcast-pred-app-data`.
-Nobody needs to run anything by hand day to day.
+Everything below runs in AWS region **us-east-1**, with S3 bucket `flowcast-pred-app-data`.
+Nobody needs to run anything by hand day to day. **To build the whole pipeline in a new AWS account,
+follow [docs/aws_setup.md](docs/aws_setup.md)**, which covers IAM roles, the bucket, the first data load,
+and every deploy step in order.
 
 ```
 7:00 a.m.   EventBridge Scheduler ─► Lambda flowcast-daily-ingest ─► S3 raw/ (+ raw/_ready/<date>/_READY.json)
 7:30 a.m.   EventBridge Scheduler ─► Lambda flowcast-monitor ─► CloudWatch metrics ─► alarms ─► SNS email
 Sun 8 a.m.  EventBridge Scheduler ─► Lambda flowcast-retrain ─► SageMaker Training job ─► S3 models/final/
-accuracy < 85%  ─► CloudWatch alarm ─► email + flowcast-retrain (automatic fix)
+caught < 50% two days running ─► CloudWatch alarm ─► email + flowcast-retrain (automatic fix)
 any time    API Gateway flowcast-api ─► Lambda flowcast-predict ─► newest model + live USGS/Open-Meteo ─► JSON
 ```
 
@@ -201,6 +217,7 @@ any time    API Gateway flowcast-api ─► Lambda flowcast-predict ─► newes
 - API, retraining, monitoring and alerts: [`deploy/app/README.md`](deploy/app/README.md), using
   `bash deploy/app/setup.sh <step>`. After a code change: `git pull`, `bash deploy/app/setup.sh build`,
   then `bash deploy/app/setup.sh update`.
+- Web app: `bash deploy/app/setup.sh streamlit` (after a change to `app/`, run it again).
 - See everything at once: `bash deploy/app/setup.sh status`.
 
 **IAM roles:** `flowcast-lambda-role` (Lambdas), `flowcast-scheduler-role` (EventBridge Scheduler),

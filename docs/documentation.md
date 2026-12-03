@@ -239,7 +239,7 @@ Eastern time at the top, because Lambda runs on UTC.
 |---|---|---|
 | `flowcast-daily-ingest` (`ingestion/lambda_ingest.py`) | EventBridge Scheduler, 7:00 a.m. | reads the current combined files from S3, pulls 30 days, merges, writes back, then `raw/_ready/<date>/_READY.json` |
 | `flowcast-predict` (`api/lambda_api.py`) | API Gateway `flowcast-api`, every request | routes `/predict`, `/history`, `/gauges`, `/health`; returns JSON |
-| `flowcast-retrain` (`model/lambda_retrain.py`) | Scheduler (Sun 8 a.m.), the accuracy alarm, or by hand | starts a SageMaker Training job running `train_final_models` |
+| `flowcast-retrain` (`model/lambda_retrain.py`) | Scheduler (Sun 8 a.m.), the recall ("Caught") alarm, or by hand | starts a SageMaker Training job running `train_final_models` |
 | `flowcast-monitor` (`model/lambda_monitor.py`) | Scheduler, 7:30 a.m. | grades the last 30 days and sends the results to CloudWatch |
 
 ### `lambda_ingest.py`
@@ -277,7 +277,10 @@ Eastern time at the top, because Lambda runs on UTC.
 | Folder | Contents |
 |---|---|
 | `deploy/ingest/` | `Dockerfile`, `requirements.txt` (no scikit-learn) and the step-by-step setup in `README.md` |
-| `deploy/app/` | `Dockerfile`, `requirements.txt`, `setup.sh` (build, permissions, retrain, training-status, predict, api, monitor, schedules, alerts, update, status) and `README.md` |
+| `deploy/app/` | `Dockerfile`, `requirements.txt`, `setup.sh` (build, permissions, retrain, training-status, predict, api, monitor, schedules, alerts, update, streamlit, app-url, status) and `README.md` |
+| `app/` | the Streamlit web app (`streamlit_app.py`), its `Dockerfile` and `requirements.txt`; deployed to ECS Fargate by `setup.sh streamlit` |
+
+The full setup, from an empty AWS account, is in [aws_setup.md](aws_setup.md).
 
 One image, `flowcast-app`, both trains the models (SageMaker) and loads them (Lambda), so the
 scikit-learn version that saves a model is always the one that reads it.

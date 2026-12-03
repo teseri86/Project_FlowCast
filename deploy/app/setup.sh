@@ -11,9 +11,13 @@
 #   bash deploy/app/setup.sh monitor        # create flowcast-monitor and run it once   (~5-10 min)
 #   bash deploy/app/setup.sh schedules      # daily monitor 7:30 a.m., weekly retrain Sunday 8 a.m.
 #   bash deploy/app/setup.sh alerts you@example.com   # email alerts + alarms + automatic retraining
+#                                           # (rerun without an email to just update the alarms)
+#   bash deploy/app/setup.sh streamlit      # build the web app (app/) and run it on ECS Fargate (~8 min)
+#   bash deploy/app/setup.sh app-url        # print the web app's current address
 #   bash deploy/app/setup.sh status         # summary of everything
 #
 # After a code change: git pull, then `build`, then `update` (points every Lambda at the new image).
+# After a change to app/: git pull, then `streamlit` (the app's address changes; `app-url` prints it).
 # Every step can be rerun safely.
 
 set -euo pipefail
@@ -178,7 +182,7 @@ step_schedules() {
 }
 
 step_alerts() {
-  local email=${1:?Usage: bash deploy/app/setup.sh alerts you@example.com}
+  local email=${1:-}
   local topic
   topic=$(aws sns create-topic --name flowcast-alerts --query TopicArn --output text)
   cat > "$WORK/topic-policy.json" <<EOF
@@ -188,8 +192,12 @@ step_alerts() {
   "Action":"sns:Publish","Resource":"$topic","Condition":{"StringEquals":{"aws:SourceAccount":"$ACCOUNT"}}}]}
 EOF
   aws sns set-topic-attributes --topic-arn "$topic" --attribute-name Policy --attribute-value "file://$WORK/topic-policy.json"
-  aws sns subscribe --topic-arn "$topic" --protocol email --notification-endpoint "$email" >/dev/null
-  echo "Email subscription requested: CHECK $email AND CLICK 'Confirm subscription'."
+  if [[ -n "$email" ]]; then
+    aws sns subscribe --topic-arn "$topic" --protocol email --notification-endpoint "$email" >/dev/null
+    echo "Email subscription requested: CHECK $email AND CLICK 'Confirm subscription'."
+  else
+    echo "No email given - keeping the current subscribers, updating the alarms only."
+  fi
 
   lambda_errors() {   # alarm-name function threshold period
     aws cloudwatch put-metric-alarm --alarm-name "$1" --namespace AWS/Lambda --metric-name Errors \
@@ -198,8 +206,9 @@ EOF
       --alarm-actions "$topic"
     echo "  alarm $1"
   }
-  lambda_errors flowcast-ingest-failed flowcast-daily-ingest 1 86400
-  lambda_errors flowcast-monitor-failed flowcast-monitor 1 86400
+  # 1-hour windows: a failure is reported within the hour, and an old error doesn't keep the alarm on all day
+  lambda_errors flowcast-ingest-failed flowcast-daily-ingest 1 3600
+  lambda_errors flowcast-monitor-failed flowcast-monitor 1 3600
   lambda_errors flowcast-predict-errors flowcast-predict 5 3600
 
   aws cloudwatch put-metric-alarm --alarm-name flowcast-data-stale --namespace FlowCast --metric-name DataAgeDays \
@@ -207,16 +216,24 @@ EOF
     --treat-missing-data notBreaching --alarm-actions "$topic"
   echo "  alarm flowcast-data-stale"
 
-  # THE AUTOMATIC FIX: accuracy drops -> email + start retraining.
+  # THE AUTOMATIC FIX: the model starts missing real events -> email + start retraining.
+  # Watches recall ("Caught"), not accuracy: high-water and drought days are rare, so accuracy can stay
+  # high while the model misses them. Two days in a row, because a 30-day window may hold only 2-3 events.
   aws lambda add-permission --function-name flowcast-retrain --statement-id cloudwatch-alarms \
     --action lambda:InvokeFunction --principal lambda.alarms.cloudwatch.amazonaws.com \
     --source-account "$ACCOUNT" >/dev/null 2>&1 || true
   for model in high_water drought; do
+    aws cloudwatch put-metric-alarm --alarm-name "flowcast-caught-$model" --namespace FlowCast --metric-name Caught \
+      --dimensions Name=Model,Value=$model --statistic Minimum --period 86400 --evaluation-periods 2 \
+      --threshold 0.5 --comparison-operator LessThanThreshold --treat-missing-data notBreaching \
+      --alarm-actions "$topic" "$FN_ARN:flowcast-retrain"
+    echo "  alarm flowcast-caught-$model (caught < 50% two days running -> email + retrain)"
+    # accuracy stays as an email-only health check
     aws cloudwatch put-metric-alarm --alarm-name "flowcast-accuracy-$model" --namespace FlowCast --metric-name Accuracy \
       --dimensions Name=Model,Value=$model --statistic Minimum --period 86400 --evaluation-periods 1 \
       --threshold 0.85 --comparison-operator LessThanThreshold --treat-missing-data notBreaching \
-      --alarm-actions "$topic" "$FN_ARN:flowcast-retrain"
-    echo "  alarm flowcast-accuracy-$model (below 85% -> email + retrain)"
+      --alarm-actions "$topic"
+    echo "  alarm flowcast-accuracy-$model (below 85% -> email only)"
   done
 
   # A failed or stopped training job -> email.
@@ -235,11 +252,100 @@ step_update() {
   done
 }
 
+# ---------------------------------------------------------------- Streamlit web app (app/) on ECS Fargate
+APP_REPO=flowcast-streamlit
+APP_IMAGE=$REGISTRY/$APP_REPO:latest
+CLUSTER=flowcast
+SERVICE=flowcast-streamlit
+
+app_url() {   # the running task's public address ("" if none)
+  local task eni ip
+  task=$(aws ecs list-tasks --cluster "$CLUSTER" --service-name "$SERVICE" --desired-status RUNNING \
+    --query 'taskArns[0]' --output text 2>/dev/null || echo None)
+  [[ -z "$task" || "$task" == "None" ]] && return 0
+  eni=$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$task" \
+    --query "tasks[0].attachments[0].details[?name=='networkInterfaceId'].value" --output text)
+  ip=$(aws ec2 describe-network-interfaces --network-interface-ids "$eni" \
+    --query 'NetworkInterfaces[0].Association.PublicIp' --output text)
+  [[ -n "$ip" && "$ip" != "None" ]] && echo "http://$ip"
+  return 0
+}
+
+step_streamlit() {
+  local api vpc subnets sg
+  api=$(aws apigatewayv2 get-apis --query "Items[?Name=='flowcast-api'].ApiEndpoint | [0]" --output text)
+  [[ -z "$api" || "$api" == "None" ]] && { echo "No flowcast-api yet: run the 'api' step first." >&2; exit 1; }
+
+  echo "1/5 building the app image from app/ ..."
+  aws ecr describe-repositories --repository-names "$APP_REPO" >/dev/null 2>&1 \
+    || aws ecr create-repository --repository-name "$APP_REPO" >/dev/null
+  aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY" >/dev/null
+  docker build --provenance=false -t "$APP_REPO" app/ || docker build -t "$APP_REPO" app/
+  docker tag "$APP_REPO:latest" "$APP_IMAGE"
+  docker push "$APP_IMAGE" >/dev/null
+
+  echo "2/5 cluster, log group and task definition ..."
+  aws ecs create-cluster --cluster-name "$CLUSTER" >/dev/null
+  aws logs create-log-group --log-group-name /ecs/flowcast-streamlit 2>/dev/null || true
+  ACCOUNT=$ACCOUNT REGION=$REGION APP_IMAGE=$APP_IMAGE API=$api python3 - > "$WORK/taskdef.json" <<'PY'
+import json, os
+e = os.environ
+print(json.dumps({
+    "family": "flowcast-streamlit", "networkMode": "awsvpc", "requiresCompatibilities": ["FARGATE"],
+    "cpu": "512", "memory": "1024",
+    "runtimePlatform": {"cpuArchitecture": "X86_64", "operatingSystemFamily": "LINUX"},
+    "executionRoleArn": f"arn:aws:iam::{e['ACCOUNT']}:role/flowcast-ecs-execution-role",
+    "taskRoleArn": f"arn:aws:iam::{e['ACCOUNT']}:role/flowcast-streamlit-role",
+    "containerDefinitions": [{
+        "name": "streamlit", "image": e["APP_IMAGE"], "essential": True,
+        "portMappings": [{"containerPort": 80, "protocol": "tcp"}],
+        "environment": [{"name": "FLOWCAST_API", "value": e["API"]}],
+        "logConfiguration": {"logDriver": "awslogs", "options": {
+            "awslogs-group": "/ecs/flowcast-streamlit", "awslogs-region": e["REGION"],
+            "awslogs-stream-prefix": "streamlit"}}}]}))
+PY
+  aws ecs register-task-definition --cli-input-json "file://$WORK/taskdef.json" >/dev/null
+
+  echo "3/5 network (default VPC, port 80 open) ..."
+  vpc=$(aws ec2 describe-vpcs --filters Name=isDefault,Values=true --query 'Vpcs[0].VpcId' --output text)
+  [[ "$vpc" == "None" ]] && { echo "This account has no default VPC." >&2; exit 1; }
+  subnets=$(aws ec2 describe-subnets --filters Name=vpc-id,Values="$vpc" Name=default-for-az,Values=true \
+    --query 'Subnets[].SubnetId' --output text | tr '\t' ',')
+  sg=$(aws ec2 describe-security-groups --filters Name=group-name,Values=flowcast-streamlit-sg Name=vpc-id,Values="$vpc" \
+    --query 'SecurityGroups[0].GroupId' --output text)
+  if [[ "$sg" == "None" || -z "$sg" ]]; then
+    sg=$(aws ec2 create-security-group --group-name flowcast-streamlit-sg --description "FlowCast Streamlit web app" \
+      --vpc-id "$vpc" --query GroupId --output text)
+  fi
+  aws ec2 authorize-security-group-ingress --group-id "$sg" --protocol tcp --port 80 --cidr 0.0.0.0/0 >/dev/null 2>&1 || true
+
+  echo "4/5 starting the service ..."
+  if [[ "$(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" --query 'services[0].status' --output text 2>/dev/null)" == "ACTIVE" ]]; then
+    aws ecs update-service --cluster "$CLUSTER" --service "$SERVICE" --task-definition flowcast-streamlit \
+      --desired-count 1 --force-new-deployment >/dev/null
+  else
+    aws ecs create-service --cluster "$CLUSTER" --service-name "$SERVICE" --task-definition flowcast-streamlit \
+      --desired-count 1 --launch-type FARGATE \
+      --network-configuration "awsvpcConfiguration={subnets=[$subnets],securityGroups=[$sg],assignPublicIp=ENABLED}" >/dev/null
+  fi
+  aws ecs wait services-stable --cluster "$CLUSTER" --services "$SERVICE"
+
+  echo "5/5 the app is running at:  $(app_url)"
+  echo "(This address changes every time the app is redeployed: 'bash deploy/app/setup.sh app-url' prints it.)"
+}
+
+step_app_url() {
+  local url
+  url=$(app_url)
+  if [[ -n "$url" ]]; then echo "$url"; else echo "The web app isn't running (run the 'streamlit' step)."; fi
+}
+
 step_status() {
   echo "Lambdas:"; aws lambda list-functions --query "Functions[?starts_with(FunctionName,'flowcast')].[FunctionName,PackageType,Architectures[0],MemorySize,Timeout]" --output table
   echo "Schedules:"; aws scheduler list-schedules --query "Schedules[?starts_with(Name,'flowcast')].[Name,State]" --output table
   echo "Alarms:"; aws cloudwatch describe-alarms --alarm-name-prefix flowcast --query "MetricAlarms[].[AlarmName,StateValue]" --output table
   echo "API:"; aws apigatewayv2 get-apis --query "Items[?Name=='flowcast-api'].ApiEndpoint" --output text
+  echo "Web app:"; step_app_url
   echo "Newest models:"; aws s3 ls "s3://$BUCKET/models/final/" --recursive | tail -3
 }
 
@@ -254,6 +360,8 @@ case "${1:-}" in
   schedules) step_schedules ;;
   alerts) shift; step_alerts "$@" ;;
   update) step_update ;;
+  streamlit) step_streamlit ;;
+  app-url) step_app_url ;;
   status) step_status ;;
-  *) sed -n '2,17p' "$0"; exit 1 ;;
+  *) sed -n '2,21p' "$0"; exit 1 ;;
 esac
