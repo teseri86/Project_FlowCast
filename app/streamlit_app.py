@@ -68,6 +68,11 @@ def show_charts(gauge_id):
     df = pd.DataFrame(hist["days"])
     df["date"] = pd.to_datetime(df["date"])
 
+    # One date axis for both charts: short "Sep 06" labels, tilted 45 degrees so they don't crowd
+    date_x = alt.X("date:T", title=None, axis=alt.Axis(format="%b %d", labelAngle=-45, labelAlign="right",
+                                                       labelBaseline="middle", labelPadding=6, labelOverlap=True))
+    CHART_HEIGHT = 320
+
     # Chart 1: daily level + 7-day average, with high-water and drought lines
     levels = df.melt(
         id_vars="date",
@@ -80,7 +85,7 @@ def show_charts(gauge_id):
         alt.Chart(levels)
         .mark_line()
         .encode(
-            x=alt.X("date:T", title=None),
+            x=date_x,
             y=alt.Y("value:Q", title=f"Level ({hist.get('units', 'cfs')})"),
             color=alt.Color("series:N", title=None),
         )
@@ -94,10 +99,11 @@ def show_charts(gauge_id):
     dry_rule = (
         alt.Chart(df)
         .mark_line(color="orange", strokeDash=[6, 4])
-        .encode(x="date:T", y="dry_line:Q")
+        .encode(x=date_x, y="dry_line:Q")
     )
     st.subheader(f"Water level ({hist.get('units', 'cfs')})")
-    st.altair_chart((lines + hw_rule + dry_rule).interactive(), use_container_width=True)
+    st.altair_chart((lines + hw_rule + dry_rule).properties(height=CHART_HEIGHT, padding={"bottom": 40}).interactive(),
+                    use_container_width=True)
     st.caption("Red dashed = high-water line (90th percentile). Orange dashed = drought line (10th percentile of the 7-day average).")
 
     # Chart 2: condition scores with lines at 90 and 10
@@ -112,7 +118,7 @@ def show_charts(gauge_id):
         alt.Chart(scores)
         .mark_line()
         .encode(
-            x=alt.X("date:T", title=None),
+            x=date_x,
             y=alt.Y("score:Q", title="Score (0-100)", scale=alt.Scale(domain=[0, 100])),
             color=alt.Color("series:N", title=None),
         )
@@ -128,7 +134,8 @@ def show_charts(gauge_id):
         .encode(y="y:Q")
     )
     st.subheader("Condition scores")
-    st.altair_chart((score_lines + s90 + s10).interactive(), use_container_width=True)
+    st.altair_chart((score_lines + s90 + s10).properties(height=CHART_HEIGHT, padding={"bottom": 40}).interactive(),
+                    use_container_width=True)
     st.caption("A high-water score above 90 or a drought score below 10 means that condition is in effect.")
 
 
