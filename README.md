@@ -177,7 +177,7 @@ python -m src.flowcast.api.predict --gauge USGS-0212419274
 
 ## Web app
 
-**Current address:** [FlowCast Streamlit App][http://100.26.249.202/] (as of 2026-12-01)
+**Current address:** [FlowCast Streamlit App](http://100.26.249.202/) (as of 2026-12-01)
 
 Type an address in Mecklenburg County or the surrounding counties to get the nearest gauge's high-water
 and drought answers, the latest reading, and trend charts of the last 30–365 days. The first lookup after
